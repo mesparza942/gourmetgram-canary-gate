@@ -30,7 +30,7 @@ metadata:
   name: gourmetgram-gate-canary
   namespace: argocd
 spec:
-  project: default
+  project: gourmetgram-gate-pilot
   source:
     repoURL: https://github.com/mesparza942/gourmetgram-canary-gate.git
     targetRevision: main

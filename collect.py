@@ -86,21 +86,24 @@ def upload(endpoint, image, filename, timeout):
     status, body = http_call(endpoint, "POST", "/predict", timeout, body, {
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     })
+    return prediction_outcome(status, body), status
+
+
+def prediction_outcome(status, body):
     if not 200 <= status < 300:
-        return "http_error", status
+        return "http_error"
     match = PREDICTION.fullmatch(body) if len(body) <= RESPONSE_BYTES else None
-    outcome = "success" if match and match[1].strip() in FOOD_LABELS else "invalid_response"
-    return outcome, status
+    return "success" if match and match[1].strip() in FOOD_LABELS else "invalid_response"
 
 
-def record_request(endpoint, image, filename, row, planned, start, end, timeout, permits):
+def record_request(endpoint, image, filename, row, planned, start, end, timeout, permits, send=upload):
     try:
         began = time.perf_counter()
         if began >= end or (began - planned) * 1000 > POLICY["max_start_lag_ms"]:
             return
         row["started_ms"] = f"{(began - start) * 1000:.6f}"
         try:
-            row["outcome"], row["http_status"] = upload(endpoint, image, filename, timeout)
+            row["outcome"], row["http_status"] = send(endpoint, image, filename, timeout)
         except TimeoutError:
             row["outcome"] = "timeout"
         except (OSError, http.client.HTTPException):
@@ -108,6 +111,21 @@ def record_request(endpoint, image, filename, row, planned, start, end, timeout,
         row["latency_ms"] = f"{(time.perf_counter() - began) * 1000:.6f}"
     finally:
         permits.release()
+
+
+def scheduled_requests(order, seconds, rate, start):
+    for slot in range(seconds * rate):
+        planned = start + slot / rate
+        while (remaining := planned - time.perf_counter()) > 0:
+            time.sleep(remaining)
+        image_id = order[slot % len(order)]
+        # Alternate submission order to avoid giving one endpoint a systematic head start.
+        order_this_slot = ENVIRONMENTS if slot % 2 == 0 else ENVIRONMENTS[::-1]
+        for environment in order_this_slot:
+            row = dict(zip(FIELDS, (
+                environment, slot, image_id, f"{slot * 1000 / rate:.6f}", "", "", "not_sent", "",
+            )))
+            yield environment, planned, row
 
 
 def collect_window(endpoints, images, order, seconds, settings, prefix):
@@ -118,24 +136,15 @@ def collect_window(endpoints, images, order, seconds, settings, prefix):
     with ThreadPoolExecutor(max_workers=workers * len(endpoints)) as pool:
         start = time.perf_counter()
         end = start + seconds
-        for slot in range(seconds * rate):
-            planned = start + slot / rate
-            while (remaining := planned - time.perf_counter()) > 0:
-                time.sleep(remaining)
-            image_id = order[slot % len(order)]
-            # Alternate submission order to avoid giving one endpoint a systematic head start.
-            order_this_slot = ENVIRONMENTS if slot % 2 == 0 else ENVIRONMENTS[::-1]
-            for environment in order_this_slot:
-                row = dict(zip(FIELDS, (
-                    environment, slot, image_id, f"{slot * 1000 / rate:.6f}", "", "", "not_sent", "",
-                )))
-                rows.append(row)
-                if not permits[environment].acquire(blocking=False):
-                    continue
-                pending.append(pool.submit(
-                    record_request, endpoints[environment], images[image_id], f"{prefix}-{environment}-{slot}",
-                    row, planned, start, end, timeout, permits[environment],
-                ))
+        for environment, planned, row in scheduled_requests(order, seconds, rate, start):
+            rows.append(row)
+            if not permits[environment].acquire(blocking=False):
+                continue
+            pending.append(pool.submit(
+                record_request, endpoints[environment], images[row["image_id"]],
+                f"{prefix}-{environment}-{row['slot']}", row, planned, start, end, timeout,
+                permits[environment],
+            ))
         for future in pending:
             future.result()
         if (remaining := end - time.perf_counter()) > 0:
@@ -143,7 +152,7 @@ def collect_window(endpoints, images, order, seconds, settings, prefix):
     return start, rows
 
 
-def collect(args):
+def collect(args, run_window=collect_window, transport="http.client"):
     config = json.loads(args.targets.read_bytes())
     endpoints = {}
     deployments = {}
@@ -169,12 +178,12 @@ def collect(args):
 
     args.output.mkdir(parents=True, exist_ok=False)
     prefix = uuid.uuid4().hex
-    settings = {"rate": args.rate, "workers": args.workers, "timeout": args.timeout}
+    settings = {"rate": args.rate, "workers": args.workers, "timeout": args.timeout, "transport": transport}
     timestamp = datetime.now(timezone.utc).isoformat()
     started = time.perf_counter()
     if args.warmup:
-        collect_window(endpoints, images, order, args.warmup, settings, f"{prefix}-warmup")
-    measurement_start, rows = collect_window(endpoints, images, order, args.seconds, settings, prefix)
+        run_window(endpoints, images, order, args.warmup, settings, f"{prefix}-warmup")
+    measurement_start, rows = run_window(endpoints, images, order, args.seconds, settings, prefix)
     version_checks = {}
     for environment, endpoint in endpoints.items():
         deployments[environment]["measurement_start_s"] = f"{measurement_start - started:.9f}"
@@ -198,7 +207,7 @@ def collect(args):
     print(f"Captured {len(rows)} request records in {args.output}")
 
 
-def main():
+def main(collector=collect, add_options=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("targets", "manifest", "image_root", "output"):
         parser.add_argument(name, type=Path)
@@ -210,6 +219,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4, help="maximum in-flight requests per endpoint")
     parser.add_argument("--timeout", type=int, default=3, help="HTTP socket timeout in seconds")
     parser.add_argument("--seed", type=int, default=5306)
+    if add_options is not None:
+        add_options(parser)
     args = parser.parse_args()
     if (min(args.rate, args.seconds, args.workers, args.timeout) < 1 or args.warmup < 0
             or args.seconds + args.warmup + 3 * args.timeout >= POLICY["timeout_s"]):
@@ -217,7 +228,7 @@ def main():
     if args.phase == "final" and args.source != "chameleon":
         parser.error("the final phase uses Chameleon deployments")
     try:
-        collect(args)
+        collector(args)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 

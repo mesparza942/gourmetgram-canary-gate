@@ -1,0 +1,176 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: gourmetgram-gate-evaluate
+  namespace: argo
+spec:
+  entrypoint: evaluate-pair
+  serviceAccountName: gourmetgram-gate-evaluation
+  activeDeadlineSeconds: 600
+  artifactRepositoryRef:
+    configMap: artifact-repositories
+    key: default-v1
+  nodeSelector:
+    kubernetes.io/hostname: node3
+  arguments:
+    parameters:
+      - name: code-configmap
+      - name: workload-key
+      - name: phase
+        value: pilot
+      - name: rate
+        value: "2"
+      - name: seconds
+        value: "120"
+      - name: warmup
+        value: "30"
+      - name: baseline-digest
+      - name: canary-digest
+      - name: baseline-version
+      - name: canary-version
+  volumes:
+    - name: gate-code
+      configMap:
+        name: "{{workflow.parameters.code-configmap}}"
+  templates:
+    - name: evaluate-pair
+      steps:
+        - - name: locust-pair
+            template: collect
+        - - name: gate-decision
+            template: evaluate
+            arguments:
+              artifacts:
+                - name: measurements
+                  from: "{{steps.locust-pair.outputs.artifacts.measurements}}"
+        - - name: mlflow-evidence
+            template: log
+            arguments:
+              artifacts:
+                - name: measurements
+                  from: "{{steps.locust-pair.outputs.artifacts.measurements}}"
+                - name: decision
+                  from: "{{steps.gate-decision.outputs.artifacts.decision}}"
+      outputs:
+        parameters:
+          - name: decision
+            valueFrom:
+              parameter: "{{steps.gate-decision.outputs.parameters.decision}}"
+          - name: mlflow-run-id
+            valueFrom:
+              parameter: "{{steps.mlflow-evidence.outputs.parameters.mlflow-run-id}}"
+
+    - name: collect
+      activeDeadlineSeconds: 270
+      inputs:
+        artifacts:
+          - name: food11
+            path: /tmp/food11
+            s3:
+              key: "{{workflow.parameters.workload-key}}"
+      container:
+        image: python:3.11-slim
+        imagePullPolicy: IfNotPresent
+        command: [sh, -ec]
+        args:
+          - |
+            python -m pip install --quiet --disable-pip-version-check --no-cache-dir -r /gate/requirements-locust.txt
+            exec python /gate/collect_pair.py "$@"
+          - collect
+          - --workload
+          - /tmp/food11
+          - --output
+          - "/tmp/evidence/{{workflow.name}}"
+          - --phase
+          - "{{workflow.parameters.phase}}"
+          - --rate
+          - "{{workflow.parameters.rate}}"
+          - --seconds
+          - "{{workflow.parameters.seconds}}"
+          - --warmup
+          - "{{workflow.parameters.warmup}}"
+          - --baseline-digest
+          - "{{workflow.parameters.baseline-digest}}"
+          - --canary-digest
+          - "{{workflow.parameters.canary-digest}}"
+          - --baseline-version
+          - "{{workflow.parameters.baseline-version}}"
+          - --canary-version
+          - "{{workflow.parameters.canary-version}}"
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+      outputs:
+        artifacts:
+          - name: measurements
+            path: "/tmp/evidence/{{workflow.name}}"
+            s3:
+              key: "gourmetgram-gate/runs/{{workflow.name}}/measurements.tgz"
+
+    - name: evaluate
+      inputs:
+        artifacts:
+          - name: measurements
+            path: /tmp/evidence
+      container:
+        image: python:3.11-slim
+        imagePullPolicy: IfNotPresent
+        command: [sh, -ec]
+        args:
+          - |
+            status=0
+            python /gate/gate.py /tmp/evidence/trial.json /tmp/evidence/requests.csv > /tmp/decision.json || status=$?
+            case "$status" in 0|1|2) ;; *) exit "$status" ;; esac
+            python -c 'import json; print(json.load(open("/tmp/decision.json"))["decision"])' | tee /tmp/gate-decision
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+      outputs:
+        parameters:
+          - name: decision
+            valueFrom:
+              path: /tmp/gate-decision
+        artifacts:
+          - name: decision
+            path: /tmp/decision.json
+            s3:
+              key: "gourmetgram-gate/runs/{{workflow.name}}/decision.tgz"
+
+    - name: log
+      inputs:
+        artifacts:
+          - name: measurements
+            path: /tmp/evidence
+          - name: decision
+            path: /tmp/decision.json
+      container:
+        image: ghcr.io/mlflow/mlflow:v3.9.0
+        imagePullPolicy: IfNotPresent
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: http://mlflow.gourmetgram-platform.svc.cluster.local:8000
+        command: [python, /gate/log_mlflow.py]
+        args:
+          - --evidence
+          - /tmp/evidence
+          - --decision
+          - /tmp/decision.json
+          - --experiment
+          - GourmetGram Canary Gate
+          - --workflow
+          - "{{workflow.name}}"
+          - --code-version
+          - "{{workflow.parameters.code-configmap}}"
+          - --run-id-file
+          - /tmp/mlflow-run-id
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+      outputs:
+        parameters:
+          - name: mlflow-run-id
+            valueFrom:
+              path: /tmp/mlflow-run-id

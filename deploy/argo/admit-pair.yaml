@@ -1,0 +1,144 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: gourmetgram-gate-admit
+  namespace: argo
+spec:
+  entrypoint: admission
+  serviceAccountName: gourmetgram-gate-admission
+  activeDeadlineSeconds: 600
+  synchronization:
+    mutex:
+      name: gourmetgram-gate-isolated-canary
+  artifactRepositoryRef:
+    configMap: artifact-repositories
+    key: default-v1
+  nodeSelector:
+    kubernetes.io/hostname: node3
+  arguments:
+    parameters:
+      - name: code-configmap
+      - name: workload-key
+      - name: phase
+        value: pilot
+      - name: rate
+        value: "2"
+      - name: seconds
+        value: "120"
+      - name: warmup
+        value: "30"
+      - name: baseline-digest
+      - name: canary-digest
+      - name: baseline-version
+      - name: canary-version
+      - name: rollback-revision
+  volumes:
+    - name: gate-code
+      configMap:
+        name: "{{workflow.parameters.code-configmap}}"
+  templates:
+    - name: admission
+      dag:
+        failFast: false
+        tasks:
+          - name: capture-releases
+            template: capture-releases
+          - name: evaluate
+            depends: capture-releases.Succeeded
+            templateRef:
+              name: gourmetgram-gate-evaluate
+              template: evaluate-pair
+          - name: restore-rejected-canary
+            depends: evaluate.Succeeded
+            when: "{{tasks.evaluate.outputs.parameters.decision}} == FAIL || {{tasks.evaluate.outputs.parameters.decision}} == HOLD"
+            template: restore
+            arguments:
+              parameters:
+                - name: decision
+                  value: "{{tasks.evaluate.outputs.parameters.decision}}"
+                - name: run-id
+                  value: "{{tasks.evaluate.outputs.parameters.mlflow-run-id}}"
+                - name: evaluation-status
+                  value: Succeeded
+                - name: release-snapshot
+                  value: "{{tasks.capture-releases.outputs.parameters.release-snapshot}}"
+          - name: hold-and-restore
+            depends: evaluate.Failed || evaluate.Errored
+            template: restore
+            arguments:
+              parameters:
+                - name: decision
+                  value: HOLD
+                - name: run-id
+                  value: ""
+                - name: evaluation-status
+                  value: "{{tasks.evaluate.status}}"
+                - name: release-snapshot
+                  value: "{{tasks.capture-releases.outputs.parameters.release-snapshot}}"
+
+    - name: capture-releases
+      activeDeadlineSeconds: 45
+      container:
+        image: python:3.11-slim
+        command: [python, /gate/release_action.py, capture]
+        env:
+          - name: BASELINE_VERSION
+            value: "{{workflow.parameters.baseline-version}}"
+          - name: BASELINE_DIGEST
+            value: "{{workflow.parameters.baseline-digest}}"
+          - name: CANARY_VERSION
+            value: "{{workflow.parameters.canary-version}}"
+          - name: CANARY_DIGEST
+            value: "{{workflow.parameters.canary-digest}}"
+          - name: ROLLBACK_REVISION
+            value: "{{workflow.parameters.rollback-revision}}"
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+      outputs:
+        parameters:
+          - name: release-snapshot
+            valueFrom:
+              path: /tmp/releases.json
+
+    - name: restore
+      activeDeadlineSeconds: 170
+      inputs:
+        parameters:
+          - name: decision
+          - name: run-id
+          - name: evaluation-status
+          - name: release-snapshot
+      volumes:
+        - name: argocd-credential
+          secret:
+            secretName: gourmetgram-gate-argocd
+      container:
+        image: ghcr.io/mlflow/mlflow:v3.9.0
+        command: [python, /gate/release_action.py, restore]
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: http://mlflow.gourmetgram-platform.svc.cluster.local:8000
+          - name: GATE_WORKFLOW
+            value: "{{workflow.name}}"
+          - name: GATE_DECISION
+            value: "{{inputs.parameters.decision}}"
+          - name: MLFLOW_RUN_ID
+            value: "{{inputs.parameters.run-id}}"
+          - name: EVALUATION_STATUS
+            value: "{{inputs.parameters.evaluation-status}}"
+          - name: RELEASE_SNAPSHOT
+            value: "{{inputs.parameters.release-snapshot}}"
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+          - name: argocd-credential
+            mountPath: /var/run/gourmetgram/argocd
+            readOnly: true
+      outputs:
+        parameters:
+          - name: mlflow-run-id
+            valueFrom:
+              path: /tmp/rollback-run-id

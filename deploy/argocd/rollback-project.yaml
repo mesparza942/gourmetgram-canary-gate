@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: gourmetgram-gate-pilot
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://github.com/mesparza942/gourmetgram-canary-gate.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: gourmetgram-gate-pilot
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service
+  roles:
+    - name: restore-canary
+      policies:
+        - p, proj:gourmetgram-gate-pilot:restore-canary, applications, get, gourmetgram-gate-pilot/gourmetgram-gate-canary, allow
+        - p, proj:gourmetgram-gate-pilot:restore-canary, applications, sync, gourmetgram-gate-pilot/gourmetgram-gate-canary, allow
