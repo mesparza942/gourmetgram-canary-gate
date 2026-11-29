@@ -1,0 +1,51 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gourmetgram-gate-baseline
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mesparza942/gourmetgram-canary-gate.git
+    targetRevision: main
+    path: deploy/charts/gourmetgram-gate-serving
+    helm:
+      parameters:
+        - name: role
+          value: baseline
+          forceString: true
+        - name: image
+          value: registry.kube-system.svc.cluster.local:5000/gourmetgram-app@sha256:9fd6c925b8ee8e48cb004b542e9601e0fbf3baf0daca491cc5cc60fc4319e965
+          forceString: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gourmetgram-gate-pilot
+  syncPolicy:
+    syncOptions:
+      - FailOnSharedResource=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gourmetgram-gate-canary
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/mesparza942/gourmetgram-canary-gate.git
+    targetRevision: main
+    path: deploy/charts/gourmetgram-gate-serving
+    helm:
+      parameters:
+        - name: role
+          value: canary
+          forceString: true
+        - name: image
+          value: registry.kube-system.svc.cluster.local:5000/gourmetgram-app@sha256:9fd6c925b8ee8e48cb004b542e9601e0fbf3baf0daca491cc5cc60fc4319e965
+          forceString: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gourmetgram-gate-pilot
+  syncPolicy:
+    syncOptions:
+      - FailOnSharedResource=true

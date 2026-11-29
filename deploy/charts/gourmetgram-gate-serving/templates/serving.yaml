@@ -1,0 +1,53 @@
+{{- $role := required "Set role to baseline or canary." .Values.role -}}
+{{- if not (has $role (list "baseline" "canary")) -}}
+{{- fail "Role must be baseline or canary." -}}
+{{- end -}}
+{{- $image := required "Set the resolved GourmetGram container image." .Values.image -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $role }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ $role }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ $role }}
+  template:
+    metadata:
+      labels:
+        app: {{ $role }}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: {{ .Values.node | quote }}
+      containers:
+        - name: gourmetgram-app
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /version
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $role }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ $role }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ $role }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
