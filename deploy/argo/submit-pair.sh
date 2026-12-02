@@ -30,7 +30,7 @@ if [[ -n ${GATE_ROLLBACK_REVISION:-} ]]; then
     exit 2
   fi
   template=gourmetgram-gate-admit
-  code_files+=(deploy/argo/argocd_api.py deploy/argo/release_action.py)
+  code_files+=(deploy/argo/argocd_api.py deploy/argo/release_action.py deploy/argo/promote_release.py)
   rollback_parameter=$(printf '      - name: rollback-revision\n        value: "%s"' "$GATE_ROLLBACK_REVISION")
 fi
 fingerprint=$(cat "${code_files[@]}" | shasum -a 256 | cut -c 1-16)

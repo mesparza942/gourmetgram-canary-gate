@@ -31,4 +31,31 @@ python3 deploy/argo/bootstrap_rollback_token.py
 
 Set `GATE_ROLLBACK_REVISION` to the full Argo CD Git revision whose Canary image matches Production. Then use the same `submit-pair.sh` command with the actual restored version and digest as the baseline and the staged isolated candidate as Canary. To test HOLD in the Argo UI, set the measurement window to five seconds, warm-up to zero, and the request rate to two per second per service.
 
-FAIL and HOLD block promotion and request a sync of the isolated Canary Deployment. A failed evaluator that produces no verifiable result is recorded as HOLD. The restore step confirms the applied Git revision and verifies that the isolated Canary serves the same model version and image digest as Production. It attaches `rollback.json` to the matching MLflow run. The workflow skips restoration on PASS. The existing promotion workflow is a separate integration step.
+FAIL and HOLD block promotion and request a sync of the isolated Canary Deployment. A failed evaluator that produces no verifiable result is recorded as HOLD. The restore step confirms the applied Git revision and verifies that the isolated Canary serves the same model version and image digest as Production. It attaches `rollback.json` to the matching MLflow run. A saved PASS enters the isolated promotion path.
+
+
+## Promote an approved candidate to the isolated release replica
+
+Apply the replica definition and provision its Argo CD credential from Node1:
+
+```sh
+kubectl apply -f deploy/argocd/promotion-replica.yaml
+python3 deploy/argo/bootstrap_rollback_token.py --promotion
+```
+
+In Argo CD, sync `gourmetgram-gate-release` once to initialize its baseline Deployment and Service. The application runs in its own namespace with the existing serving chart. Its 48-hour credential is limited to reading, updating, and syncing that application.
+
+The admission workflow checks the finished PASS record in MLflow and rechecks the evaluated Canary identity. It calls the original `promote-model` image retagging step for the isolated `gate-release` tag. Argo CD deploys the approved digest to the replica and the workflow verifies its model version and image identity. The existing model-alias step sets `gate-release` in MLflow once the rollout is verified. The evaluation run retains `promotion-deployment.json` and `promotion.json` to connect the decision, Argo CD sync, running image, and alias.
+
+
+## Run the held-out Food-11 study
+
+Prepare the final Food-11 archive as described above. On Chameleon Node1, with the two isolated serving applications synced, run the study from the repository root:
+
+```sh
+PYTHONPATH="$PWD" python3 deploy/argo/run_study.py \
+  --workload-root "$WORKLOAD_ROOT" --workload-key "$WORKLOAD_KEY" \
+  --study-id "$STUDY_ID" --output "$STUDY_OUTPUT"
+```
+
+Use the verified held-out workload containing 220 images and a new output directory. The runner preassigns 15 sequential trials across five blocks and checks that the baseline pod, image and resources stay stable. It stages each Canary condition, submits an evaluation-only workflow, verifies the MLflow artifacts, replays the gate decision, and saves the results locally on Node1. It restores Canary to its original deployment after the trials. The workflow records the condition and Locust subprocess cost alongside the usual evaluation artifacts. The gate receives the paired request records and trial settings. To resume a stopped study, run the same command with `--resume` and the same output folder. The runner checks the saved assignments and keeps completed pairs.

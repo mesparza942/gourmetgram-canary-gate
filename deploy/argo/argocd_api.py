@@ -11,7 +11,7 @@ APPLICATION = "gourmetgram-gate-canary"
 APPLICATION_PATH = "/api/v1/applications/" + APPLICATION
 
 
-def request(path, certificate, *, token=None, body=None, dial_host=ARGOCD_HOST):
+def request(path, certificate, *, token=None, body=None, method=None, dial_host=ARGOCD_HOST):
     context = ssl.create_default_context(cadata=certificate)
     # Connect to the service IP during setup on Node1 and verify its DNS name in TLS.
     connection = http.client.HTTPSConnection(ARGOCD_HOST, timeout=12, context=context)
@@ -25,7 +25,7 @@ def request(path, certificate, *, token=None, body=None, dial_host=ARGOCD_HOST):
         headers["Authorization"] = "Bearer " + token
     try:
         connection.request(
-            "GET" if body is None else "POST", path,
+            method or ("GET" if body is None else "POST"), path,
             body=None if body is None else json.dumps(body).encode(), headers=headers,
         )
         with connection.getresponse() as response:

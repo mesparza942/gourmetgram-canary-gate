@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gourmetgram-gate-release
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: gourmetgram-gate-release
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://github.com/mesparza942/gourmetgram-canary-gate.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: gourmetgram-gate-release
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service
+  roles:
+    - name: promote-replica
+      policies:
+        - p, proj:gourmetgram-gate-release:promote-replica, applications, get, gourmetgram-gate-release/gourmetgram-gate-release, allow
+        - p, proj:gourmetgram-gate-release:promote-replica, applications, update, gourmetgram-gate-release/gourmetgram-gate-release, allow
+        - p, proj:gourmetgram-gate-release:promote-replica, applications, sync, gourmetgram-gate-release/gourmetgram-gate-release, allow
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gourmetgram-gate-release
+  namespace: argocd
+spec:
+  project: gourmetgram-gate-release
+  source:
+    repoURL: https://github.com/mesparza942/gourmetgram-canary-gate.git
+    targetRevision: cea8757fa2921a85e4c120078e7343a3f378a913
+    path: deploy/charts/gourmetgram-gate-serving
+    helm:
+      parameters:
+        - name: role
+          value: baseline
+          forceString: true
+        - name: image
+          value: registry.kube-system.svc.cluster.local:5000/gourmetgram-app@sha256:9fd6c925b8ee8e48cb004b542e9601e0fbf3baf0daca491cc5cc60fc4319e965
+          forceString: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gourmetgram-gate-release
+  syncPolicy:
+    syncOptions:
+      - FailOnSharedResource=true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gourmetgram-gate-read-release
+  namespace: gourmetgram-gate-release
+rules:
+  - apiGroups: [""]
+    resources: [endpoints]
+    resourceNames: [baseline]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gourmetgram-gate-read-release
+  namespace: gourmetgram-gate-release
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gourmetgram-gate-read-release
+subjects:
+  - kind: ServiceAccount
+    name: gourmetgram-gate-admission
+    namespace: argo

@@ -14,6 +14,10 @@ spec:
     kubernetes.io/hostname: node3
   arguments:
     parameters:
+      - name: workload-seed
+        value: "5306"
+      - name: study-assignment
+        value: "{}"
       - name: code-configmap
       - name: workload-key
       - name: phase
@@ -34,9 +38,19 @@ spec:
         name: "{{workflow.parameters.code-configmap}}"
   templates:
     - name: evaluate-pair
+      inputs:
+        parameters:
+          - name: workload-seed
+            default: "5306"
+          - name: study-assignment
+            default: "{}"
       steps:
         - - name: locust-pair
             template: collect
+            arguments:
+              parameters:
+                - name: workload-seed
+                  value: "{{inputs.parameters.workload-seed}}"
         - - name: gate-decision
             template: evaluate
             arguments:
@@ -46,6 +60,9 @@ spec:
         - - name: mlflow-evidence
             template: log
             arguments:
+              parameters:
+                - name: study-assignment
+                  value: "{{inputs.parameters.study-assignment}}"
               artifacts:
                 - name: measurements
                   from: "{{steps.locust-pair.outputs.artifacts.measurements}}"
@@ -63,6 +80,8 @@ spec:
     - name: collect
       activeDeadlineSeconds: 270
       inputs:
+        parameters:
+          - name: workload-seed
         artifacts:
           - name: food11
             path: /tmp/food11
@@ -75,8 +94,14 @@ spec:
         args:
           - |
             python -m pip install --quiet --disable-pip-version-check --no-cache-dir -r /gate/requirements-locust.txt
+            seed="$1"
+            shift
+            if [ "$seed" != "5306" ]; then
+              set -- "$@" --seed "$seed"
+            fi
             exec python /gate/collect_pair.py "$@"
           - collect
+          - "{{inputs.parameters.workload-seed}}"
           - --workload
           - /tmp/food11
           - --output
@@ -140,6 +165,8 @@ spec:
 
     - name: log
       inputs:
+        parameters:
+          - name: study-assignment
         artifacts:
           - name: measurements
             path: /tmp/evidence
@@ -151,8 +178,17 @@ spec:
         env:
           - name: MLFLOW_TRACKING_URI
             value: http://mlflow.gourmetgram-platform.svc.cluster.local:8000
-        command: [python, /gate/log_mlflow.py]
+        command: [sh, -ec]
         args:
+          - |
+            assignment="$1"
+            shift
+            if [ "$assignment" != "{}" ]; then
+              set -- "$@" --study-assignment "$assignment"
+            fi
+            exec python /gate/log_mlflow.py "$@"
+          - log
+          - "{{inputs.parameters.study-assignment}}"
           - --evidence
           - /tmp/evidence
           - --decision

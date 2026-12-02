@@ -48,6 +48,16 @@ spec:
             templateRef:
               name: gourmetgram-gate-evaluate
               template: evaluate-pair
+          - name: promote-approved-canary
+            depends: evaluate.Succeeded
+            when: "{{tasks.evaluate.outputs.parameters.decision}} == PASS"
+            template: promote
+            arguments:
+              parameters:
+                - name: run-id
+                  value: "{{tasks.evaluate.outputs.parameters.mlflow-run-id}}"
+                - name: release-snapshot
+                  value: "{{tasks.capture-releases.outputs.parameters.release-snapshot}}"
           - name: restore-rejected-canary
             depends: evaluate.Succeeded
             when: "{{tasks.evaluate.outputs.parameters.decision}} == FAIL || {{tasks.evaluate.outputs.parameters.decision}} == HOLD"
@@ -142,3 +152,113 @@ spec:
           - name: mlflow-run-id
             valueFrom:
               path: /tmp/rollback-run-id
+
+    - name: promote
+      inputs:
+        parameters:
+          - name: run-id
+          - name: release-snapshot
+      steps:
+        - - name: authorize-release
+            template: authorize-release
+            arguments:
+              parameters:
+                - name: run-id
+                  value: "{{inputs.parameters.run-id}}"
+                - name: release-snapshot
+                  value: "{{inputs.parameters.release-snapshot}}"
+        - - name: retag-image
+            templateRef:
+              name: promote-model
+              template: skopeo-retag
+            arguments:
+              parameters:
+                - name: source-environment
+                  value: canary
+                - name: target-environment
+                  value: gate-release
+                - name: model-version
+                  value: "{{steps.authorize-release.outputs.parameters.model-version}}"
+        - - name: deploy-approved-digest
+            template: promotion-action
+            arguments:
+              parameters:
+                - name: action
+                  value: deploy
+                - name: run-id
+                  value: "{{inputs.parameters.run-id}}"
+                - name: release-snapshot
+                  value: "{{inputs.parameters.release-snapshot}}"
+        - - name: update-release-alias
+            templateRef:
+              name: promote-model
+              template: set-mlflow-alias
+            arguments:
+              parameters:
+                - name: alias
+                  value: gate-release
+                - name: model-version
+                  value: "{{steps.authorize-release.outputs.parameters.model-version}}"
+        - - name: verify-promotion
+            template: promotion-action
+            arguments:
+              parameters:
+                - name: action
+                  value: confirm
+                - name: run-id
+                  value: "{{inputs.parameters.run-id}}"
+                - name: release-snapshot
+                  value: "{{inputs.parameters.release-snapshot}}"
+
+    - name: authorize-release
+      activeDeadlineSeconds: 45
+      inputs:
+        parameters:
+          - name: run-id
+          - name: release-snapshot
+      container:
+        image: ghcr.io/mlflow/mlflow:v3.9.0
+        command: [python, /gate/promote_release.py, approve]
+        env: &promotionEnvironment
+          - name: MLFLOW_TRACKING_URI
+            value: http://mlflow.gourmetgram-platform.svc.cluster.local:8000
+          - name: GATE_WORKFLOW
+            value: "{{workflow.name}}"
+          - name: MLFLOW_RUN_ID
+            value: "{{inputs.parameters.run-id}}"
+          - name: RELEASE_SNAPSHOT
+            value: "{{inputs.parameters.release-snapshot}}"
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+      outputs:
+        parameters:
+          - name: model-version
+            valueFrom:
+              path: /tmp/approved-model
+
+    - name: promotion-action
+      activeDeadlineSeconds: 160
+      inputs:
+        parameters:
+          - name: action
+          - name: run-id
+          - name: release-snapshot
+      volumes:
+        - name: release-credential
+          secret:
+            secretName: gourmetgram-gate-release-argocd
+      container:
+        image: ghcr.io/mlflow/mlflow:v3.9.0
+        command: [python, /gate/promote_release.py]
+        args:
+          - "{{inputs.parameters.action}}"
+        env: *promotionEnvironment
+        volumeMounts:
+          - name: gate-code
+            mountPath: /gate
+            readOnly: true
+          - name: release-credential
+            mountPath: /var/run/gourmetgram/release-argocd
+            readOnly: true

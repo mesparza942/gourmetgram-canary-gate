@@ -37,10 +37,23 @@ def main():
     parser.add_argument("--workflow", required=True)
     parser.add_argument("--code-version", required=True)
     parser.add_argument("--run-id-file", type=Path, required=True)
+    parser.add_argument("--study-assignment", default="{}")
     args = parser.parse_args()
     trial = json.loads((args.evidence / "trial.json").read_text(encoding="utf-8"))
     decision = json.loads(args.decision.read_text(encoding="utf-8"))
+    study = json.loads(args.study_assignment)
     artifacts = [args.evidence / name for name in EVIDENCE_FILES] + [args.decision]
+    study_tags = {}
+    if study:
+        required = {"study_id", "trial_number", "block", "position", "scenario", "seed"}
+        if set(study) != required or study["seed"] != trial["workload_seed"]:
+            raise ValueError("The study assignment does not match the workload run")
+        if study["scenario"] not in {"healthy", "delay", "http503"} or trial["phase"] != "final":
+            raise ValueError("Use a valid condition and the final dataset for a study run")
+        assignment_file = args.evidence / "study_assignment.json"
+        assignment_file.write_text(json.dumps(study, indent=2) + "\n", encoding="utf-8")
+        artifacts.extend((assignment_file, args.evidence / "collector_cost.json"))
+        study_tags = {f"study.{key}": str(value) for key, value in study.items()}
     if trial["trial_id"] != args.workflow or decision["trial_id"] != args.workflow:
         raise ValueError("The workflow, trial and decision IDs must match")
     if not all(file.is_file() for file in artifacts):
@@ -57,6 +70,7 @@ def main():
             "gate.reason": "; ".join(decision["reasons"]),
             "gate.mode": "evaluation-only",
             "baseline.kind": "isolated-production-replica",
+            **study_tags,
         },
     )
     run_id = run.info.run_id

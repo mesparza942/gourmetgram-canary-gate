@@ -3,10 +3,12 @@
 import argparse
 import json
 import re
+import resource
 import shutil
 import ssl
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -69,6 +71,7 @@ def main():
     parser.add_argument("--rate", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--warmup", type=int, required=True)
+    parser.add_argument("--seed", type=int, default=5306)
     for service in SERVICE_NAMES.values():
         parser.add_argument(f"--{service}-digest", required=True)
         parser.add_argument(f"--{service}-version", required=True)
@@ -91,12 +94,20 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     target_file = args.output.parent / "targets.json"
     target_file.write_text(json.dumps(targets), encoding="utf-8")
+    started = time.monotonic()
     subprocess.run([
         sys.executable, str(Path(__file__).with_name("collect_locust.py")),
         str(target_file), str(manifest), str(args.workload / "Food-11"), str(args.output),
         "--source", "chameleon", "--phase", args.phase, "--rate", str(args.rate),
-        "--seconds", str(args.seconds), "--warmup", str(args.warmup),
+        "--seconds", str(args.seconds), "--warmup", str(args.warmup), "--seed", str(args.seed),
     ], check=True)
+    cost = resource.getrusage(resource.RUSAGE_CHILDREN)
+    (args.output / "collector_cost.json").write_text(json.dumps({
+        "scope": "Locust subprocess, including input validation, warm-up and measurement",
+        "elapsed_s": time.monotonic() - started,
+        "cpu_seconds": cost.ru_utime + cost.ru_stime,
+        "peak_rss_kib_linux": cost.ru_maxrss,
+    }, indent=2) + "\n", encoding="utf-8")
 
     shutil.copyfile(manifest, args.output / "workload_manifest.json")
     trial_path = args.output / "trial.json"
